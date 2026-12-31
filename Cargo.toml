@@ -1,0 +1,22 @@
+[package]
+name = "chronolor"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+
+[dependencies]
+anyhow = "1.0.105"
+jiff = "1.1.1"
+relm4 = { version = "0.11.0", features = ["libadwaita", "gnome_50"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+thiserror = "2.0.28"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+mod_module_files = "deny"
+unwrap_used = "deny"
+expect_used = "warn"
+dbg_macro = "deny"
+todo = "warn"
