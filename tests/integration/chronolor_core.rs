@@ -149,7 +149,7 @@ fn one_time_task_hides_marker_when_completed_and_prevents_double_completion() ->
 }
 
 #[test]
-fn monthly_undo_enforces_lifo_order_and_history_deletion_keeps_active_task() -> TestResult {
+fn monthly_completed_shows_only_latest_cycle_and_unwinds_on_undo() -> TestResult {
     let mut db = Database::open_in_memory()?;
     let today = Date::new(2027, 1, 10)?;
 
@@ -163,57 +163,86 @@ fn monthly_undo_enforces_lifo_order_and_history_deletion_keeps_active_task() -> 
         },
     )?;
 
-    let jan_receipt = tasks::complete(&mut db, bill.id, today)?;
-    let feb_receipt = tasks::complete(&mut db, bill.id, today)?;
+    let jan = tasks::complete(&mut db, bill.id, today)?;
+    let feb = tasks::complete(&mut db, bill.id, today)?;
+    let mar = tasks::complete(&mut db, bill.id, today)?;
 
-    assert_eq!(
-        scores::get_day(&db, today)?.get(Category::Intellectual),
-        ScoreCount::new(2)
-    );
+    // Only March is visible in Completed
+    let visible = tasks::list_completions(&db)?;
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].id, mar.completion_id);
+    assert_eq!(visible[0].cycle, Some(YearMonth::new(2027, 3)?));
 
-    // Completed history lists newest first: Feb can be undone, Jan cannot yet
-    let history = tasks::list_completions(&db)?;
-    assert_eq!(history.len(), 2);
-    assert_eq!(history[0].id, feb_receipt.completion_id);
-    assert!(history[0].can_undo);
-    assert_eq!(history[1].id, jan_receipt.completion_id);
-    assert!(!history[1].can_undo);
-
-    // Attempting out-of-order undo fails without corrupting next_due_cycle or score
+    // Out-of-order undo (e.g. from an older toast) is still rejected
     assert!(matches!(
-        tasks::undo_completion(&mut db, jan_receipt.completion_id),
+        tasks::undo_completion(&mut db, jan.completion_id),
         Err(AppError::OutOfOrderUndo)
     ));
-    assert_eq!(
-        scores::get_day(&db, today)?.get(Category::Intellectual),
-        ScoreCount::new(2)
-    );
 
-    // Undoing Feb succeeds and unlocks Jan
-    tasks::undo_completion(&mut db, feb_receipt.completion_id)?;
-    assert_eq!(
-        scores::get_day(&db, today)?.get(Category::Intellectual),
-        ScoreCount::new(1)
-    );
-    let history_after = tasks::list_completions(&db)?;
-    assert_eq!(history_after.len(), 1);
-    assert!(history_after[0].can_undo);
-
-    // Removing Jan's card from history keeps the recurring task active at Feb 2027 and keeps the point
-    tasks::delete_completed_entry(&mut db, jan_receipt.completion_id)?;
+    // Deleting March hides it without resurfacing Feb or Jan
+    let deleted_mar = tasks::delete_completed_entry(&mut db, mar.completion_id)?;
     assert!(tasks::list_completions(&db)?.is_empty());
-    assert_eq!(
-        scores::get_day(&db, today)?.get(Category::Intellectual),
-        ScoreCount::new(1)
-    );
-    assert_eq!(
-        tasks::list_all(&db)?[0].schedule,
-        TaskSchedule::Monthly {
-            day_of_month: Some(DayOfMonth::try_from(10_u8)?),
+
+    // Restoring March via toast undo brings it back intact
+    tasks::restore_deleted(&mut db, &deleted_mar)?;
+    assert_eq!(tasks::list_completions(&db)?[0].id, mar.completion_id);
+
+    // Undoing unwinds Mar -> Feb -> Jan -> empty
+    tasks::undo_completion(&mut db, mar.completion_id)?;
+    assert_eq!(tasks::list_completions(&db)?[0].id, feb.completion_id);
+
+    tasks::undo_completion(&mut db, feb.completion_id)?;
+    assert_eq!(tasks::list_completions(&db)?[0].id, jan.completion_id);
+
+    tasks::undo_completion(&mut db, jan.completion_id)?;
+    assert!(tasks::list_completions(&db)?.is_empty());
+    assert!(scores::get_day(&db, today)?.is_empty());
+
+    Ok(())
+}
+
+#[test]
+fn deleting_active_or_completed_tasks_can_be_undone_with_history() -> TestResult {
+    let mut db = Database::open_in_memory()?;
+    let today = Date::new(2027, 2, 1)?;
+
+    // Active monthly task with completion history
+    let monthly = tasks::create(
+        &db,
+        NewTask::Monthly {
+            title: TaskTitle::try_from("Pay electricity")?,
+            reward: PositiveCategory::Intellectual,
+            day_of_month: Some(DayOfMonth::try_from(15_u8)?),
             start_cycle: YearMonth::new(2027, 1)?,
-            next_due_cycle: YearMonth::new(2027, 2)?,
-        }
-    );
+        },
+    )?;
+    let jan = tasks::complete(&mut db, monthly.id, today)?;
+
+    let deleted_monthly = tasks::delete(&mut db, monthly.id)?;
+    assert!(tasks::list_all(&db)?.is_empty());
+    assert!(tasks::list_completions(&db)?.is_empty());
+
+    tasks::restore_deleted(&mut db, &deleted_monthly)?;
+    assert_eq!(tasks::list_all(&db)?.len(), 1);
+    assert_eq!(tasks::list_completions(&db)?[0].id, jan.completion_id);
+
+    // Completed one-time task deleted from Completed list
+    let one_time = tasks::create(
+        &db,
+        NewTask::OneTime {
+            title: TaskTitle::try_from("Finish benchmark")?,
+            reward: PositiveCategory::Intellectual,
+            deadline: None,
+        },
+    )?;
+    let done = tasks::complete(&mut db, one_time.id, today)?;
+
+    let deleted_done = tasks::delete_completed_entry(&mut db, done.completion_id)?;
+    assert_eq!(tasks::list_all(&db)?.len(), 1);
+
+    tasks::restore_deleted(&mut db, &deleted_done)?;
+    assert_eq!(tasks::list_all(&db)?.len(), 2);
+    assert_eq!(tasks::list_completions(&db)?.len(), 2);
 
     Ok(())
 }

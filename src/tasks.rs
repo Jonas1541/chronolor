@@ -9,9 +9,9 @@ use crate::scores;
 use crate::shared::Category;
 
 pub use domain::{
-    CalendarMarker, CompletedEntry, CompletionId, CompletionReceipt, DayOfMonth, NewTask, Task,
-    TaskId, TaskSchedule, TaskTitle, YearMonth, pending_markers_for_month,
-    pending_markers_for_year,
+    CalendarMarker, CompletedEntry, CompletionId, CompletionReceipt, DayOfMonth, DeletedItem,
+    DeletedTask, NewTask, StoredCompletion, Task, TaskId, TaskSchedule, TaskTitle, YearMonth,
+    pending_markers_for_month, pending_markers_for_year,
 };
 
 pub fn create(db: &Database, new_task: NewTask) -> Result<Task, AppError> {
@@ -26,8 +26,16 @@ pub fn list_completions(db: &Database) -> Result<Vec<CompletedEntry>, AppError> 
     repo::list_completions(db.conn())
 }
 
-pub fn delete(db: &Database, id: TaskId) -> Result<(), AppError> {
-    repo::delete(db.conn(), id)
+/// Deletes a task (and its completion history) and returns a snapshot so the deletion can be undone.
+pub fn delete(db: &mut Database, id: TaskId) -> Result<DeletedItem, AppError> {
+    let tx = db.conn_mut().transaction()?;
+
+    let task = repo::find_by_id(&tx, id)?.ok_or_else(|| AppError::TaskNotFound(id.get()))?;
+    let completions = repo::list_completions_for_task(&tx, id)?;
+    repo::delete(&tx, id)?;
+
+    tx.commit()?;
+    Ok(DeletedItem::Task(DeletedTask { task, completions }))
 }
 
 /// Completes a task and awards +1 to `completed_on` within a single atomic transaction.
@@ -115,19 +123,50 @@ pub fn undo_completion(db: &mut Database, id: CompletionId) -> Result<(), AppErr
     Ok(())
 }
 
-/// Removes an item from the Completed list:
-/// - For a one-time task: deletes the task permanently (keeping any earned day score).
+/// Removes an item from the Completed list and returns a snapshot for toast undo:
+/// - For a one-time task: deletes the task (keeping any earned day score).
 /// - For a monthly cycle: removes only that month's completion record, keeping the recurring task active.
-pub fn delete_completed_entry(db: &mut Database, id: CompletionId) -> Result<(), AppError> {
+pub fn delete_completed_entry(
+    db: &mut Database,
+    id: CompletionId,
+) -> Result<DeletedItem, AppError> {
     let tx = db.conn_mut().transaction()?;
 
     let record = repo::find_completion_by_id(&tx, id)?
         .ok_or_else(|| AppError::CompletionNotFound(id.get()))?;
 
-    if record.cycle.is_none() {
+    let deleted = if record.cycle.is_none() {
+        let task = repo::find_by_id(&tx, record.task_id)?
+            .ok_or_else(|| AppError::TaskNotFound(record.task_id.get()))?;
+        let completions = repo::list_completions_for_task(&tx, record.task_id)?;
         repo::delete(&tx, record.task_id)?;
+        DeletedItem::Task(DeletedTask { task, completions })
     } else {
         repo::delete_completion(&tx, id)?;
+        DeletedItem::MonthlyCompletion(record)
+    };
+
+    tx.commit()?;
+    Ok(deleted)
+}
+
+/// Restores a previously deleted task or monthly completion record from a toast undo action.
+pub fn restore_deleted(db: &mut Database, item: &DeletedItem) -> Result<(), AppError> {
+    let tx = db.conn_mut().transaction()?;
+
+    match item {
+        DeletedItem::Task(deleted) => {
+            repo::restore_task(&tx, &deleted.task)?;
+            for comp in &deleted.completions {
+                repo::restore_completion(&tx, comp)?;
+            }
+        }
+        DeletedItem::MonthlyCompletion(comp) => {
+            if repo::find_by_id(&tx, comp.task_id)?.is_none() {
+                return Err(AppError::TaskNotFound(comp.task_id.get()));
+            }
+            repo::restore_completion(&tx, comp)?;
+        }
     }
 
     tx.commit()?;

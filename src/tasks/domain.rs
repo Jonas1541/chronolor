@@ -294,8 +294,28 @@ pub struct CompletedEntry {
     pub completed_on: Date,
     /// `Some(cycle)` for monthly task completions; `None` for one-time tasks.
     pub cycle: Option<YearMonth>,
-    /// Whether this completion can currently be undone without breaking monthly cycle ordering.
-    pub can_undo: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredCompletion {
+    pub id: CompletionId,
+    pub task_id: TaskId,
+    pub completed_on: Date,
+    pub cycle: Option<YearMonth>,
+    pub reward: PositiveCategory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletedTask {
+    pub task: Task,
+    pub completions: Vec<StoredCompletion>,
+}
+
+/// Snapshot of a deleted task or completion record so a temporary toast can restore it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeletedItem {
+    Task(DeletedTask),
+    MonthlyCompletion(StoredCompletion),
 }
 
 /// Projects pending/upcoming task markers onto a specific month.

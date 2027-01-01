@@ -2,8 +2,8 @@ use jiff::civil::Date;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::domain::{
-    CompletedEntry, CompletionId, DayOfMonth, NewTask, Task, TaskId, TaskSchedule, TaskTitle,
-    YearMonth,
+    CompletedEntry, CompletionId, DayOfMonth, NewTask, StoredCompletion, Task, TaskId,
+    TaskSchedule, TaskTitle, YearMonth,
 };
 use crate::error::AppError;
 use crate::shared::PositiveCategory;
@@ -57,27 +57,22 @@ impl TaskRow {
     }
 }
 
-pub(super) struct CompletionRecord {
-    pub(super) task_id: TaskId,
-    pub(super) completed_on: Date,
-    pub(super) cycle: Option<YearMonth>,
-    pub(super) reward: PositiveCategory,
-}
-
-struct CompletionRecordRow {
+struct StoredCompletionRow {
+    id: i64,
     task_id: i64,
     completed_on: String,
     cycle: Option<String>,
     reward: String,
 }
 
-impl CompletionRecordRow {
-    fn into_record(self) -> Result<CompletionRecord, AppError> {
+impl StoredCompletionRow {
+    fn into_stored(self) -> Result<StoredCompletion, AppError> {
         let completed_on = parse_req_date(self.completed_on, "completed_on")?;
         let cycle = parse_opt_ym(self.cycle)?;
         let reward = PositiveCategory::try_from(self.reward.as_str())?;
 
-        Ok(CompletionRecord {
+        Ok(StoredCompletion {
+            id: CompletionId::new(self.id),
             task_id: TaskId::new(self.task_id),
             completed_on,
             cycle,
@@ -98,13 +93,10 @@ struct CompletedEntryRow {
 }
 
 impl CompletedEntryRow {
-    fn into_entry(self) -> Result<CompletedEntry, AppError> {
-        let task_title = TaskTitle::try_from(self.task_title)?;
-        let reward = PositiveCategory::try_from(self.reward.as_str())?;
-        let completed_on = parse_req_date(self.completed_on, "completed_on")?;
+    fn into_visible_entry(self) -> Result<Option<CompletedEntry>, AppError> {
         let cycle = parse_opt_ym(self.cycle)?;
 
-        let can_undo = match self.schedule_kind.as_str() {
+        let is_visible = match self.schedule_kind.as_str() {
             "one_time" => true,
             "monthly" => {
                 let next_due = parse_req_ym(self.next_due_cycle, "next_due_cycle")?;
@@ -117,15 +109,22 @@ impl CompletedEntryRow {
             }
         };
 
-        Ok(CompletedEntry {
+        if !is_visible {
+            return Ok(None);
+        }
+
+        let task_title = TaskTitle::try_from(self.task_title)?;
+        let reward = PositiveCategory::try_from(self.reward.as_str())?;
+        let completed_on = parse_req_date(self.completed_on, "completed_on")?;
+
+        Ok(Some(CompletedEntry {
             id: CompletionId::new(self.id),
             task_id: TaskId::new(self.task_id),
             task_title,
             reward,
             completed_on,
             cycle,
-            can_undo,
-        })
+        }))
     }
 }
 
@@ -190,6 +189,50 @@ pub(super) fn insert(conn: &Connection, new_task: NewTask) -> Result<Task, AppEr
         reward,
         schedule,
     })
+}
+
+pub(super) fn restore_task(conn: &Connection, task: &Task) -> Result<(), AppError> {
+    match task.schedule {
+        TaskSchedule::OneTime {
+            deadline,
+            completed_on,
+        } => {
+            conn.execute(
+                "INSERT INTO tasks (id, title, reward, schedule_kind, deadline, completed_on)
+                 VALUES (?1, ?2, ?3, 'one_time', ?4, ?5)",
+                params![
+                    task.id.get(),
+                    task.title.as_str(),
+                    task.reward.as_str(),
+                    deadline.map(|d| d.to_string()),
+                    completed_on.map(|d| d.to_string()),
+                ],
+            )?;
+        }
+        TaskSchedule::Monthly {
+            day_of_month,
+            start_cycle,
+            next_due_cycle,
+        } => {
+            conn.execute(
+                "INSERT INTO tasks (
+                     id, title, reward, schedule_kind,
+                     day_of_month, start_cycle, next_due_cycle
+                 )
+                 VALUES (?1, ?2, ?3, 'monthly', ?4, ?5, ?6)",
+                params![
+                    task.id.get(),
+                    task.title.as_str(),
+                    task.reward.as_str(),
+                    day_of_month.map(|d| i64::from(d.get())),
+                    start_cycle.to_string(),
+                    next_due_cycle.to_string(),
+                ],
+            )?;
+        }
+    }
+
+    Ok(())
 }
 
 pub(super) fn find_by_id(conn: &Connection, id: TaskId) -> Result<Option<Task>, AppError> {
@@ -281,28 +324,59 @@ pub(super) fn insert_completion(
     Ok(CompletionId::new(conn.last_insert_rowid()))
 }
 
+pub(super) fn restore_completion(
+    conn: &Connection,
+    comp: &StoredCompletion,
+) -> Result<(), AppError> {
+    conn.execute(
+        "INSERT INTO task_completions (id, task_id, completed_on, cycle, reward)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            comp.id.get(),
+            comp.task_id.get(),
+            comp.completed_on.to_string(),
+            comp.cycle.map(|c| c.to_string()),
+            comp.reward.as_str(),
+        ],
+    )?;
+    Ok(())
+}
+
 pub(super) fn find_completion_by_id(
     conn: &Connection,
     id: CompletionId,
-) -> Result<Option<CompletionRecord>, AppError> {
+) -> Result<Option<StoredCompletion>, AppError> {
     let row = conn
         .query_row(
-            "SELECT task_id, completed_on, cycle, reward
+            "SELECT id, task_id, completed_on, cycle, reward
              FROM task_completions
              WHERE id = ?1",
             params![id.get()],
-            |r| {
-                Ok(CompletionRecordRow {
-                    task_id: r.get(0)?,
-                    completed_on: r.get(1)?,
-                    cycle: r.get(2)?,
-                    reward: r.get(3)?,
-                })
-            },
+            map_stored_completion,
         )
         .optional()?;
 
-    row.map(CompletionRecordRow::into_record).transpose()
+    row.map(StoredCompletionRow::into_stored).transpose()
+}
+
+pub(super) fn list_completions_for_task(
+    conn: &Connection,
+    task_id: TaskId,
+) -> Result<Vec<StoredCompletion>, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, task_id, completed_on, cycle, reward
+         FROM task_completions
+         WHERE task_id = ?1
+         ORDER BY id ASC",
+    )?;
+
+    let rows = stmt.query_map(params![task_id.get()], map_stored_completion)?;
+    let mut items = Vec::new();
+    for row in rows {
+        items.push(row?.into_stored()?);
+    }
+
+    Ok(items)
 }
 
 pub(super) fn list_completions(conn: &Connection) -> Result<Vec<CompletedEntry>, AppError> {
@@ -329,7 +403,9 @@ pub(super) fn list_completions(conn: &Connection) -> Result<Vec<CompletedEntry>,
 
     let mut entries = Vec::new();
     for row in rows {
-        entries.push(row?.into_entry()?);
+        if let Some(entry) = row?.into_visible_entry()? {
+            entries.push(entry);
+        }
     }
 
     Ok(entries)
@@ -357,6 +433,16 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRow> {
         day_of_month: row.get(6)?,
         start_cycle: row.get(7)?,
         next_due_cycle: row.get(8)?,
+    })
+}
+
+fn map_stored_completion(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredCompletionRow> {
+    Ok(StoredCompletionRow {
+        id: row.get(0)?,
+        task_id: row.get(1)?,
+        completed_on: row.get(2)?,
+        cycle: row.get(3)?,
+        reward: row.get(4)?,
     })
 }
 

@@ -7,7 +7,7 @@ use relm4::prelude::*;
 use crate::db::Database;
 use crate::scores::{self, DayScore};
 use crate::shared::{Category, PositiveCategory};
-use crate::tasks::{self, CompletionId, NewTask, TaskId};
+use crate::tasks::{self, CompletionId, DeletedItem, NewTask, TaskId};
 
 use super::day_view::{DayView, DayViewInit, DayViewMsg, DayViewOutput};
 use super::tasks_view::{TasksView, TasksViewInit, TasksViewMsg, TasksViewOutput};
@@ -32,6 +32,7 @@ pub enum AppMsg {
     UndoCompletion(CompletionId),
     DeleteTask(TaskId),
     DeleteCompletion(CompletionId),
+    RestoreDeleted(DeletedItem),
 }
 
 pub struct App {
@@ -49,6 +50,23 @@ impl App {
     fn show_toast(&self, message: &str) {
         let toast = adw::Toast::new(message);
         toast.set_timeout(3);
+        self.toast_overlay.add_toast(toast);
+    }
+
+    fn show_undo_delete_toast(
+        &self,
+        message: &str,
+        deleted: DeletedItem,
+        sender: &ComponentSender<Self>,
+    ) {
+        let toast = adw::Toast::new(message);
+        toast.set_button_label(Some("Undo"));
+        toast.set_timeout(5);
+
+        let restore_sender = sender.clone();
+        toast.connect_button_clicked(move |_| {
+            restore_sender.input(AppMsg::RestoreDeleted(deleted.clone()));
+        });
         self.toast_overlay.add_toast(toast);
     }
 
@@ -299,19 +317,30 @@ impl SimpleComponent for App {
                 }
                 Err(err) => self.show_toast(&format!("Cannot undo: {err}")),
             },
-            AppMsg::DeleteTask(id) => match tasks::delete(&self.db, id) {
-                Ok(()) => {
+            AppMsg::DeleteTask(id) => match tasks::delete(&mut self.db, id) {
+                Ok(deleted) => {
                     self.reload_tasks();
-                    self.show_toast("Task deleted");
+                    self.show_undo_delete_toast("Task deleted", deleted, &sender);
                 }
                 Err(err) => self.show_toast(&format!("Failed to delete task: {err}")),
             },
             AppMsg::DeleteCompletion(id) => match tasks::delete_completed_entry(&mut self.db, id) {
-                Ok(()) => {
+                Ok(deleted) => {
+                    let msg = match deleted {
+                        DeletedItem::Task(_) => "Task deleted",
+                        DeletedItem::MonthlyCompletion(_) => "Removed from completed",
+                    };
                     self.reload_tasks();
-                    self.show_toast("Removed from completed");
+                    self.show_undo_delete_toast(msg, deleted, &sender);
                 }
                 Err(err) => self.show_toast(&format!("Failed to remove item: {err}")),
+            },
+            AppMsg::RestoreDeleted(item) => match tasks::restore_deleted(&mut self.db, &item) {
+                Ok(()) => {
+                    self.reload_tasks();
+                    self.show_toast("Restored");
+                }
+                Err(err) => self.show_toast(&format!("Failed to restore: {err}")),
             },
         }
     }

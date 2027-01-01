@@ -443,18 +443,11 @@ fn build_completed_row(
 
     row.add_suffix(&build_reward_dot(entry.reward));
 
-    let undo_tooltip = if entry.can_undo {
-        "Undo completion (-1 point)"
-    } else {
-        "Undo newer cycle first"
-    };
-
     let undo_btn = gtk::Button::builder()
         .icon_name("edit-undo-symbolic")
         .css_classes(["flat", "circular"])
         .valign(gtk::Align::Center)
-        .sensitive(entry.can_undo)
-        .tooltip_text(undo_tooltip)
+        .tooltip_text("Undo completion (-1 point)")
         .build();
 
     let entry_id = entry.id;
