@@ -1,4 +1,5 @@
 use chronolor::db::Database;
+use chronolor::error::AppError;
 use chronolor::scores::{self, DayScore, MonthGrid, TileRect};
 use chronolor::shared::{Category, PositiveCategory, ScoreCount};
 use chronolor::tasks::{
@@ -63,7 +64,6 @@ fn month_grid_and_quadrant_geometry_work() -> TestResult {
 fn overdue_monthly_task_awards_point_on_completion_day_and_clears_past_marker() -> TestResult {
     let mut db = Database::open_in_memory()?;
 
-    // Monthly bill due on the 31st starting Jan 2027
     let bill = tasks::create(
         &db,
         NewTask::Monthly {
@@ -74,11 +74,9 @@ fn overdue_monthly_task_awards_point_on_completion_day_and_clears_past_marker() 
         },
     )?;
 
-    // On Feb 5, 2027, the Jan 2027 cycle is still overdue
     let feb_05 = Date::new(2027, 2, 5)?;
     assert!(bill.is_overdue(feb_05));
 
-    // In 2027, projects Jan 31 and Feb 28 (clamped); in 2028, projects Feb 29 (leap year)
     let list_before = tasks::list_all(&db)?;
     let markers_2027 = pending_markers_for_year(&list_before, 2027)?;
     assert!(markers_2027.contains_key(&Date::new(2027, 1, 31)?));
@@ -87,7 +85,6 @@ fn overdue_monthly_task_awards_point_on_completion_day_and_clears_past_marker() 
     let markers_2028 = pending_markers_for_year(&list_before, 2028)?;
     assert!(markers_2028.contains_key(&Date::new(2028, 2, 29)?));
 
-    // Completing on Feb 5 awards the point to Feb 5 and advances the due cycle to Feb 2027
     let receipt = tasks::complete(&mut db, bill.id, feb_05)?;
     assert_eq!(
         scores::get_day(&db, feb_05)?.get(Category::Intellectual),
@@ -95,7 +92,6 @@ fn overdue_monthly_task_awards_point_on_completion_day_and_clears_past_marker() 
     );
     assert!(scores::get_day(&db, Date::new(2027, 1, 31)?)?.is_empty());
 
-    // Jan 2027 marker disappears; Feb 2027 remains visible and is no longer overdue
     let list_after = tasks::list_all(&db)?;
     assert!(!list_after[0].is_overdue(feb_05));
     assert!(pending_markers_for_month(&list_after, 2027, 1)?.is_empty());
@@ -103,8 +99,7 @@ fn overdue_monthly_task_awards_point_on_completion_day_and_clears_past_marker() 
         pending_markers_for_month(&list_after, 2027, 2)?.contains_key(&Date::new(2027, 2, 28)?)
     );
 
-    // Undoing completion reverts the point on Feb 5 and restores the Jan 2027 due cycle
-    tasks::undo_completion(&mut db, &receipt)?;
+    tasks::undo_completion(&mut db, receipt.completion_id)?;
     assert!(scores::get_day(&db, feb_05)?.is_empty());
 
     let list_reverted = tasks::list_all(&db)?;
@@ -144,14 +139,81 @@ fn one_time_task_hides_marker_when_completed_and_prevents_double_completion() ->
         ScoreCount::new(1)
     );
     assert!(pending_markers_for_month(&tasks::list_all(&db)?, 2027, 3)?.is_empty());
-
-    // Second completion fails instead of awarding duplicate points
     assert!(tasks::complete(&mut db, task.id, done_day).is_err());
 
-    // Undo restores the marker and clears the day's score
-    tasks::undo_completion(&mut db, &receipt)?;
+    tasks::undo_completion(&mut db, receipt.completion_id)?;
     assert!(scores::get_day(&db, done_day)?.is_empty());
     assert!(pending_markers_for_month(&tasks::list_all(&db)?, 2027, 3)?.contains_key(&due));
+
+    Ok(())
+}
+
+#[test]
+fn monthly_undo_enforces_lifo_order_and_history_deletion_keeps_active_task() -> TestResult {
+    let mut db = Database::open_in_memory()?;
+    let today = Date::new(2027, 1, 10)?;
+
+    let bill = tasks::create(
+        &db,
+        NewTask::Monthly {
+            title: TaskTitle::try_from("Pay rent")?,
+            reward: PositiveCategory::Intellectual,
+            day_of_month: Some(DayOfMonth::try_from(10_u8)?),
+            start_cycle: YearMonth::new(2027, 1)?,
+        },
+    )?;
+
+    let jan_receipt = tasks::complete(&mut db, bill.id, today)?;
+    let feb_receipt = tasks::complete(&mut db, bill.id, today)?;
+
+    assert_eq!(
+        scores::get_day(&db, today)?.get(Category::Intellectual),
+        ScoreCount::new(2)
+    );
+
+    // Completed history lists newest first: Feb can be undone, Jan cannot yet
+    let history = tasks::list_completions(&db)?;
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].id, feb_receipt.completion_id);
+    assert!(history[0].can_undo);
+    assert_eq!(history[1].id, jan_receipt.completion_id);
+    assert!(!history[1].can_undo);
+
+    // Attempting out-of-order undo fails without corrupting next_due_cycle or score
+    assert!(matches!(
+        tasks::undo_completion(&mut db, jan_receipt.completion_id),
+        Err(AppError::OutOfOrderUndo)
+    ));
+    assert_eq!(
+        scores::get_day(&db, today)?.get(Category::Intellectual),
+        ScoreCount::new(2)
+    );
+
+    // Undoing Feb succeeds and unlocks Jan
+    tasks::undo_completion(&mut db, feb_receipt.completion_id)?;
+    assert_eq!(
+        scores::get_day(&db, today)?.get(Category::Intellectual),
+        ScoreCount::new(1)
+    );
+    let history_after = tasks::list_completions(&db)?;
+    assert_eq!(history_after.len(), 1);
+    assert!(history_after[0].can_undo);
+
+    // Removing Jan's card from history keeps the recurring task active at Feb 2027 and keeps the point
+    tasks::delete_completed_entry(&mut db, jan_receipt.completion_id)?;
+    assert!(tasks::list_completions(&db)?.is_empty());
+    assert_eq!(
+        scores::get_day(&db, today)?.get(Category::Intellectual),
+        ScoreCount::new(1)
+    );
+    assert_eq!(
+        tasks::list_all(&db)?[0].schedule,
+        TaskSchedule::Monthly {
+            day_of_month: Some(DayOfMonth::try_from(10_u8)?),
+            start_cycle: YearMonth::new(2027, 1)?,
+            next_due_cycle: YearMonth::new(2027, 2)?,
+        }
+    );
 
     Ok(())
 }

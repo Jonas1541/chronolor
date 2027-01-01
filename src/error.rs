@@ -22,6 +22,9 @@ pub enum AppError {
     #[error("completion record not found (id {0})")]
     CompletionNotFound(i64),
 
+    #[error("undo newer monthly completions before undoing an older cycle")]
+    OutOfOrderUndo,
+
     #[error("inconsistent data stored in database: {0}")]
     InvalidStoredData(String),
 }

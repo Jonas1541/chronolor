@@ -7,7 +7,7 @@ use relm4::prelude::*;
 use crate::db::Database;
 use crate::scores::{self, DayScore};
 use crate::shared::{Category, PositiveCategory};
-use crate::tasks::{self, CompletionReceipt, NewTask, TaskId};
+use crate::tasks::{self, CompletionId, NewTask, TaskId};
 
 use super::day_view::{DayView, DayViewInit, DayViewMsg, DayViewOutput};
 use super::tasks_view::{TasksView, TasksViewInit, TasksViewMsg, TasksViewOutput};
@@ -29,8 +29,9 @@ pub enum AppMsg {
     OpenNewTaskDialog,
     CreateTask(NewTask),
     CompleteTask(TaskId),
-    UndoCompletion(CompletionReceipt),
+    UndoCompletion(CompletionId),
     DeleteTask(TaskId),
+    DeleteCompletion(CompletionId),
 }
 
 pub struct App {
@@ -66,12 +67,15 @@ impl App {
     }
 
     fn reload_tasks(&self) {
-        match tasks::list_all(&self.db) {
-            Ok(list) => self.tasks_view.emit(TasksViewMsg::SetTasks {
+        match (tasks::list_all(&self.db), tasks::list_completions(&self.db)) {
+            (Ok(list), Ok(completed)) => self.tasks_view.emit(TasksViewMsg::SetState {
                 tasks: list,
+                completed,
                 today: self.today,
             }),
-            Err(err) => self.show_toast(&format!("Failed to load tasks: {err}")),
+            (Err(err), _) | (_, Err(err)) => {
+                self.show_toast(&format!("Failed to load tasks: {err}"));
+            }
         }
     }
 }
@@ -129,6 +133,7 @@ impl SimpleComponent for App {
         let today = jiff::ZonedDateTime::now().date();
         let current_score = scores::get_day(&db, today).unwrap_or_default();
         let initial_tasks = tasks::list_all(&db).unwrap_or_default();
+        let initial_completed = tasks::list_completions(&db).unwrap_or_default();
 
         let day_view = DayView::builder()
             .launch(DayViewInit {
@@ -146,12 +151,15 @@ impl SimpleComponent for App {
         let tasks_view = TasksView::builder()
             .launch(TasksViewInit {
                 tasks: initial_tasks,
+                completed: initial_completed,
                 today,
             })
             .forward(sender.input_sender(), |output| match output {
                 TasksViewOutput::Create(new_task) => AppMsg::CreateTask(new_task),
                 TasksViewOutput::Complete(id) => AppMsg::CompleteTask(id),
-                TasksViewOutput::Delete(id) => AppMsg::DeleteTask(id),
+                TasksViewOutput::DeleteTask(id) => AppMsg::DeleteTask(id),
+                TasksViewOutput::UndoCompletion(id) => AppMsg::UndoCompletion(id),
+                TasksViewOutput::DeleteCompletion(id) => AppMsg::DeleteCompletion(id),
             });
 
         let view_stack = adw::ViewStack::new();
@@ -199,7 +207,6 @@ impl SimpleComponent for App {
     }
 
     fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>) {
-        // Keep `today` accurate if the app stays open across midnight.
         let now = jiff::ZonedDateTime::now().date();
         if now != self.today {
             self.today = now;
@@ -275,22 +282,22 @@ impl SimpleComponent for App {
                     toast.set_button_label(Some("Undo"));
                     toast.set_timeout(5);
 
+                    let completion_id = receipt.completion_id;
                     let undo_sender = sender.clone();
                     toast.connect_button_clicked(move |_| {
-                        undo_sender.input(AppMsg::UndoCompletion(receipt.clone()));
+                        undo_sender.input(AppMsg::UndoCompletion(completion_id));
                     });
                     self.toast_overlay.add_toast(toast);
                 }
                 Err(err) => self.show_toast(&format!("Failed to complete task: {err}")),
             },
-            AppMsg::UndoCompletion(receipt) => match tasks::undo_completion(&mut self.db, &receipt)
-            {
+            AppMsg::UndoCompletion(id) => match tasks::undo_completion(&mut self.db, id) {
                 Ok(()) => {
                     self.reload_tasks();
                     self.reload_day();
                     self.show_toast("Task completion undone");
                 }
-                Err(err) => self.show_toast(&format!("Failed to undo completion: {err}")),
+                Err(err) => self.show_toast(&format!("Cannot undo: {err}")),
             },
             AppMsg::DeleteTask(id) => match tasks::delete(&self.db, id) {
                 Ok(()) => {
@@ -298,6 +305,13 @@ impl SimpleComponent for App {
                     self.show_toast("Task deleted");
                 }
                 Err(err) => self.show_toast(&format!("Failed to delete task: {err}")),
+            },
+            AppMsg::DeleteCompletion(id) => match tasks::delete_completed_entry(&mut self.db, id) {
+                Ok(()) => {
+                    self.reload_tasks();
+                    self.show_toast("Removed from completed");
+                }
+                Err(err) => self.show_toast(&format!("Failed to remove item: {err}")),
             },
         }
     }

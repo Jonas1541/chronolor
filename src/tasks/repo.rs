@@ -1,7 +1,10 @@
 use jiff::civil::Date;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::domain::{DayOfMonth, NewTask, Task, TaskId, TaskSchedule, TaskTitle, YearMonth};
+use super::domain::{
+    CompletedEntry, CompletionId, DayOfMonth, NewTask, Task, TaskId, TaskSchedule, TaskTitle,
+    YearMonth,
+};
 use crate::error::AppError;
 use crate::shared::PositiveCategory;
 
@@ -50,6 +53,78 @@ impl TaskRow {
             title,
             reward,
             schedule,
+        })
+    }
+}
+
+pub(super) struct CompletionRecord {
+    pub(super) task_id: TaskId,
+    pub(super) completed_on: Date,
+    pub(super) cycle: Option<YearMonth>,
+    pub(super) reward: PositiveCategory,
+}
+
+struct CompletionRecordRow {
+    task_id: i64,
+    completed_on: String,
+    cycle: Option<String>,
+    reward: String,
+}
+
+impl CompletionRecordRow {
+    fn into_record(self) -> Result<CompletionRecord, AppError> {
+        let completed_on = parse_req_date(self.completed_on, "completed_on")?;
+        let cycle = parse_opt_ym(self.cycle)?;
+        let reward = PositiveCategory::try_from(self.reward.as_str())?;
+
+        Ok(CompletionRecord {
+            task_id: TaskId::new(self.task_id),
+            completed_on,
+            cycle,
+            reward,
+        })
+    }
+}
+
+struct CompletedEntryRow {
+    id: i64,
+    task_id: i64,
+    task_title: String,
+    reward: String,
+    completed_on: String,
+    cycle: Option<String>,
+    schedule_kind: String,
+    next_due_cycle: Option<String>,
+}
+
+impl CompletedEntryRow {
+    fn into_entry(self) -> Result<CompletedEntry, AppError> {
+        let task_title = TaskTitle::try_from(self.task_title)?;
+        let reward = PositiveCategory::try_from(self.reward.as_str())?;
+        let completed_on = parse_req_date(self.completed_on, "completed_on")?;
+        let cycle = parse_opt_ym(self.cycle)?;
+
+        let can_undo = match self.schedule_kind.as_str() {
+            "one_time" => true,
+            "monthly" => {
+                let next_due = parse_req_ym(self.next_due_cycle, "next_due_cycle")?;
+                next_due.prev().ok() == cycle
+            }
+            other => {
+                return Err(AppError::InvalidStoredData(format!(
+                    "unknown schedule_kind: {other}"
+                )));
+            }
+        };
+
+        Ok(CompletedEntry {
+            id: CompletionId::new(self.id),
+            task_id: TaskId::new(self.task_id),
+            task_title,
+            reward,
+            completed_on,
+            cycle,
+            can_undo,
         })
     }
 }
@@ -192,7 +267,7 @@ pub(super) fn insert_completion(
     completed_on: Date,
     cycle: Option<YearMonth>,
     reward: PositiveCategory,
-) -> Result<i64, AppError> {
+) -> Result<CompletionId, AppError> {
     conn.execute(
         "INSERT INTO task_completions (task_id, completed_on, cycle, reward)
          VALUES (?1, ?2, ?3, ?4)",
@@ -203,13 +278,70 @@ pub(super) fn insert_completion(
             reward.as_str(),
         ],
     )?;
-    Ok(conn.last_insert_rowid())
+    Ok(CompletionId::new(conn.last_insert_rowid()))
 }
 
-pub(super) fn delete_completion(conn: &Connection, completion_id: i64) -> Result<bool, AppError> {
+pub(super) fn find_completion_by_id(
+    conn: &Connection,
+    id: CompletionId,
+) -> Result<Option<CompletionRecord>, AppError> {
+    let row = conn
+        .query_row(
+            "SELECT task_id, completed_on, cycle, reward
+             FROM task_completions
+             WHERE id = ?1",
+            params![id.get()],
+            |r| {
+                Ok(CompletionRecordRow {
+                    task_id: r.get(0)?,
+                    completed_on: r.get(1)?,
+                    cycle: r.get(2)?,
+                    reward: r.get(3)?,
+                })
+            },
+        )
+        .optional()?;
+
+    row.map(CompletionRecordRow::into_record).transpose()
+}
+
+pub(super) fn list_completions(conn: &Connection) -> Result<Vec<CompletedEntry>, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT tc.id, tc.task_id, t.title, tc.reward, tc.completed_on, tc.cycle,
+                t.schedule_kind, t.next_due_cycle
+         FROM task_completions tc
+         INNER JOIN tasks t ON t.id = tc.task_id
+         ORDER BY tc.id DESC",
+    )?;
+
+    let rows = stmt.query_map([], |r| {
+        Ok(CompletedEntryRow {
+            id: r.get(0)?,
+            task_id: r.get(1)?,
+            task_title: r.get(2)?,
+            reward: r.get(3)?,
+            completed_on: r.get(4)?,
+            cycle: r.get(5)?,
+            schedule_kind: r.get(6)?,
+            next_due_cycle: r.get(7)?,
+        })
+    })?;
+
+    let mut entries = Vec::new();
+    for row in rows {
+        entries.push(row?.into_entry()?);
+    }
+
+    Ok(entries)
+}
+
+pub(super) fn delete_completion(
+    conn: &Connection,
+    completion_id: CompletionId,
+) -> Result<bool, AppError> {
     let rows = conn.execute(
         "DELETE FROM task_completions WHERE id = ?1",
-        params![completion_id],
+        params![completion_id.get()],
     )?;
     Ok(rows > 0)
 }
@@ -228,10 +360,23 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRow> {
     })
 }
 
+fn parse_req_date(raw: String, field: &str) -> Result<Date, AppError> {
+    raw.parse::<Date>()
+        .map_err(|_| AppError::InvalidStoredData(format!("invalid date in {field}: {raw}")))
+}
+
 fn parse_opt_date(raw: Option<String>) -> Result<Option<Date>, AppError> {
     raw.map(|s| {
         s.parse::<Date>()
             .map_err(|_| AppError::InvalidStoredData(format!("invalid date: {s}")))
+    })
+    .transpose()
+}
+
+fn parse_opt_ym(raw: Option<String>) -> Result<Option<YearMonth>, AppError> {
+    raw.map(|s| {
+        s.parse::<YearMonth>()
+            .map_err(|_| AppError::InvalidStoredData(format!("invalid cycle: {s}")))
     })
     .transpose()
 }

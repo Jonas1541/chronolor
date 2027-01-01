@@ -5,18 +5,26 @@ use relm4::gtk;
 use relm4::prelude::*;
 
 use crate::shared::PositiveCategory;
-use crate::tasks::{DayOfMonth, NewTask, Task, TaskId, TaskSchedule, TaskTitle, YearMonth};
+use crate::tasks::{
+    CompletedEntry, CompletionId, DayOfMonth, NewTask, Task, TaskId, TaskSchedule, TaskTitle,
+    YearMonth,
+};
 
-use super::format_short_date;
+use super::{format_short_date, month_short_name};
 
 pub struct TasksViewInit {
     pub tasks: Vec<Task>,
+    pub completed: Vec<CompletedEntry>,
     pub today: Date,
 }
 
 #[derive(Debug)]
 pub enum TasksViewMsg {
-    SetTasks { tasks: Vec<Task>, today: Date },
+    SetState {
+        tasks: Vec<Task>,
+        completed: Vec<CompletedEntry>,
+        today: Date,
+    },
     OpenNewTaskDialog,
 }
 
@@ -24,11 +32,14 @@ pub enum TasksViewMsg {
 pub enum TasksViewOutput {
     Create(NewTask),
     Complete(TaskId),
-    Delete(TaskId),
+    DeleteTask(TaskId),
+    UndoCompletion(CompletionId),
+    DeleteCompletion(CompletionId),
 }
 
 pub struct TasksView {
     tasks: Vec<Task>,
+    completed: Vec<CompletedEntry>,
     today: Date,
     root_widget: Option<gtk::Widget>,
     content_box: gtk::Box,
@@ -40,7 +51,9 @@ impl TasksView {
             self.content_box.remove(&child);
         }
 
-        if self.tasks.is_empty() {
+        let mut active: Vec<&Task> = self.tasks.iter().filter(|t| !t.is_completed()).collect();
+
+        if active.is_empty() && self.completed.is_empty() {
             let new_btn = gtk::Button::builder()
                 .label("New Task")
                 .css_classes(["suggested-action", "pill"])
@@ -66,9 +79,6 @@ impl TasksView {
             return;
         }
 
-        let mut active: Vec<&Task> = self.tasks.iter().filter(|t| !t.is_completed()).collect();
-        let completed: Vec<&Task> = self.tasks.iter().filter(|t| t.is_completed()).collect();
-
         active.sort_by_key(|t| {
             (
                 !t.is_overdue(self.today),
@@ -86,10 +96,10 @@ impl TasksView {
             self.content_box.append(&group);
         }
 
-        if !completed.is_empty() {
+        if !self.completed.is_empty() {
             let group = adw::PreferencesGroup::builder().title("Completed").build();
-            for task in completed {
-                group.add(&build_completed_row(task, sender));
+            for entry in &self.completed {
+                group.add(&build_completed_row(entry, sender));
             }
             self.content_box.append(&group);
         }
@@ -130,7 +140,7 @@ impl TasksView {
         }
 
         row.add_suffix(&build_reward_dot(task.reward));
-        row.add_suffix(&build_delete_button(task.id, sender));
+        row.add_suffix(&build_delete_task_button(task.id, sender));
         row
     }
 
@@ -157,7 +167,6 @@ impl TasksView {
         header.pack_start(&cancel_btn);
         header.pack_end(&create_btn);
 
-        // Group 1: Task title & mandatory reward category
         let details_group = adw::PreferencesGroup::new();
 
         let title_row = adw::EntryRow::builder().title("Title").build();
@@ -186,7 +195,6 @@ impl TasksView {
         reward_row.add_suffix(&reward_toggle_box);
         details_group.add(&reward_row);
 
-        // Group 2: Schedule (one-time vs monthly)
         let schedule_group = adw::PreferencesGroup::builder().title("Schedule").build();
 
         let monthly_switch = adw::SwitchRow::builder()
@@ -195,7 +203,6 @@ impl TasksView {
             .build();
         schedule_group.add(&monthly_switch);
 
-        // One-time deadline controls
         let has_deadline_switch = adw::SwitchRow::builder().title("Set Deadline").build();
         schedule_group.add(&has_deadline_switch);
 
@@ -225,7 +232,6 @@ impl TasksView {
         deadline_row.add_suffix(&date_btn);
         schedule_group.add(&deadline_row);
 
-        // Monthly due day controls
         let has_day_switch = adw::SwitchRow::builder()
             .title("Specific Day of Month")
             .visible(false)
@@ -238,7 +244,6 @@ impl TasksView {
         day_spin.set_visible(false);
         schedule_group.add(&day_spin);
 
-        // Toggle visibility wiring
         {
             let has_deadline = has_deadline_switch.clone();
             let deadline_r = deadline_row.clone();
@@ -375,6 +380,7 @@ impl SimpleComponent for TasksView {
         let content_box = gtk::Box::new(gtk::Orientation::Vertical, 24);
         let mut model = Self {
             tasks: init.tasks,
+            completed: init.completed,
             today: init.today,
             root_widget: None,
             content_box,
@@ -391,8 +397,13 @@ impl SimpleComponent for TasksView {
 
     fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>) {
         match msg {
-            TasksViewMsg::SetTasks { tasks, today } => {
+            TasksViewMsg::SetState {
+                tasks,
+                completed,
+                today,
+            } => {
                 self.tasks = tasks;
+                self.completed = completed;
                 self.today = today;
                 self.rebuild_list(&sender);
             }
@@ -403,28 +414,75 @@ impl SimpleComponent for TasksView {
     }
 }
 
-fn build_completed_row(task: &Task, sender: &ComponentSender<TasksView>) -> adw::ActionRow {
+fn build_completed_row(
+    entry: &CompletedEntry,
+    sender: &ComponentSender<TasksView>,
+) -> adw::ActionRow {
+    let subtitle = match entry.cycle {
+        Some(cycle) => format!(
+            "{} {} · Completed on {}",
+            month_short_name(cycle.month()),
+            cycle.year(),
+            format_short_date(entry.completed_on)
+        ),
+        None => format!("Completed on {}", format_short_date(entry.completed_on)),
+    };
+
     let row = adw::ActionRow::builder()
-        .title(task.title.as_str())
+        .title(entry.task_title.as_str())
+        .subtitle(&subtitle)
         .use_markup(false)
         .css_classes(["dim-label"])
         .build();
-
-    if let TaskSchedule::OneTime {
-        completed_on: Some(date),
-        ..
-    } = task.schedule
-    {
-        row.set_subtitle(&format!("Completed on {}", format_short_date(date)));
-    }
 
     let check_icon = gtk::Image::builder()
         .icon_name("emblem-ok-symbolic")
         .valign(gtk::Align::Center)
         .build();
     row.add_prefix(&check_icon);
-    row.add_suffix(&build_reward_dot(task.reward));
-    row.add_suffix(&build_delete_button(task.id, sender));
+
+    row.add_suffix(&build_reward_dot(entry.reward));
+
+    let undo_tooltip = if entry.can_undo {
+        "Undo completion (-1 point)"
+    } else {
+        "Undo newer cycle first"
+    };
+
+    let undo_btn = gtk::Button::builder()
+        .icon_name("edit-undo-symbolic")
+        .css_classes(["flat", "circular"])
+        .valign(gtk::Align::Center)
+        .sensitive(entry.can_undo)
+        .tooltip_text(undo_tooltip)
+        .build();
+
+    let entry_id = entry.id;
+    let undo_sender = sender.clone();
+    undo_btn.connect_clicked(move |_| {
+        let _ = undo_sender.output(TasksViewOutput::UndoCompletion(entry_id));
+    });
+    row.add_suffix(&undo_btn);
+
+    let delete_tooltip = if entry.cycle.is_some() {
+        "Remove from completed history"
+    } else {
+        "Delete task"
+    };
+
+    let delete_btn = gtk::Button::builder()
+        .icon_name("user-trash-symbolic")
+        .css_classes(["flat", "circular"])
+        .valign(gtk::Align::Center)
+        .tooltip_text(delete_tooltip)
+        .build();
+
+    let delete_sender = sender.clone();
+    delete_btn.connect_clicked(move |_| {
+        let _ = delete_sender.output(TasksViewOutput::DeleteCompletion(entry_id));
+    });
+    row.add_suffix(&delete_btn);
+
     row
 }
 
@@ -441,7 +499,7 @@ fn build_reward_dot(reward: PositiveCategory) -> gtk::Box {
         .build()
 }
 
-fn build_delete_button(task_id: TaskId, sender: &ComponentSender<TasksView>) -> gtk::Button {
+fn build_delete_task_button(task_id: TaskId, sender: &ComponentSender<TasksView>) -> gtk::Button {
     let delete_btn = gtk::Button::builder()
         .icon_name("user-trash-symbolic")
         .css_classes(["flat", "circular"])
@@ -451,7 +509,7 @@ fn build_delete_button(task_id: TaskId, sender: &ComponentSender<TasksView>) -> 
 
     let delete_sender = sender.clone();
     delete_btn.connect_clicked(move |_| {
-        let _ = delete_sender.output(TasksViewOutput::Delete(task_id));
+        let _ = delete_sender.output(TasksViewOutput::DeleteTask(task_id));
     });
 
     delete_btn

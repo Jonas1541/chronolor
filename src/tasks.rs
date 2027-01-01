@@ -9,8 +9,9 @@ use crate::scores;
 use crate::shared::Category;
 
 pub use domain::{
-    CalendarMarker, CompletionReceipt, DayOfMonth, NewTask, Task, TaskId, TaskSchedule, TaskTitle,
-    YearMonth, pending_markers_for_month, pending_markers_for_year,
+    CalendarMarker, CompletedEntry, CompletionId, CompletionReceipt, DayOfMonth, NewTask, Task,
+    TaskId, TaskSchedule, TaskTitle, YearMonth, pending_markers_for_month,
+    pending_markers_for_year,
 };
 
 pub fn create(db: &Database, new_task: NewTask) -> Result<Task, AppError> {
@@ -19,6 +20,10 @@ pub fn create(db: &Database, new_task: NewTask) -> Result<Task, AppError> {
 
 pub fn list_all(db: &Database) -> Result<Vec<Task>, AppError> {
     repo::list_all(db.conn())
+}
+
+pub fn list_completions(db: &Database) -> Result<Vec<CompletedEntry>, AppError> {
+    repo::list_completions(db.conn())
 }
 
 pub fn delete(db: &Database, id: TaskId) -> Result<(), AppError> {
@@ -68,22 +73,62 @@ pub fn complete(
     })
 }
 
-/// Reverts a single task completion (for toast undo), decrementing the score
-/// on the original completion date and restoring the previous task state.
-pub fn undo_completion(db: &mut Database, receipt: &CompletionReceipt) -> Result<(), AppError> {
+/// Reverts a task completion by ID, decrementing the score on the original completion date
+/// and restoring the task's prior state. Enforces LIFO order for monthly task cycles.
+pub fn undo_completion(db: &mut Database, id: CompletionId) -> Result<(), AppError> {
     let tx = db.conn_mut().transaction()?;
 
-    let deleted = repo::delete_completion(&tx, receipt.completion_id)?;
-    if !deleted {
-        return Err(AppError::CompletionNotFound(receipt.completion_id));
+    let record = repo::find_completion_by_id(&tx, id)?
+        .ok_or_else(|| AppError::CompletionNotFound(id.get()))?;
+
+    let task = repo::find_by_id(&tx, record.task_id)?
+        .ok_or_else(|| AppError::TaskNotFound(record.task_id.get()))?;
+
+    match (task.schedule, record.cycle) {
+        (
+            TaskSchedule::OneTime {
+                completed_on: Some(_),
+                ..
+            },
+            None,
+        ) => {
+            repo::clear_one_time_completion(&tx, task.id)?;
+        }
+        (TaskSchedule::Monthly { next_due_cycle, .. }, Some(cycle)) => {
+            let expected_prev = next_due_cycle.prev()?;
+            if cycle != expected_prev {
+                return Err(AppError::OutOfOrderUndo);
+            }
+            repo::set_next_due_cycle(&tx, task.id, expected_prev)?;
+        }
+        _ => {
+            return Err(AppError::InvalidStoredData(
+                "completion record does not match task schedule".to_owned(),
+            ));
+        }
     }
 
-    match receipt.completed_cycle {
-        Some(prev_cycle) => repo::set_next_due_cycle(&tx, receipt.task_id, prev_cycle)?,
-        None => repo::clear_one_time_completion(&tx, receipt.task_id)?,
-    }
+    repo::delete_completion(&tx, id)?;
+    scores::decrement_in_tx(&tx, record.completed_on, Category::from(record.reward))?;
 
-    scores::decrement_in_tx(&tx, receipt.completed_on, Category::from(receipt.reward))?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Removes an item from the Completed list:
+/// - For a one-time task: deletes the task permanently (keeping any earned day score).
+/// - For a monthly cycle: removes only that month's completion record, keeping the recurring task active.
+pub fn delete_completed_entry(db: &mut Database, id: CompletionId) -> Result<(), AppError> {
+    let tx = db.conn_mut().transaction()?;
+
+    let record = repo::find_completion_by_id(&tx, id)?
+        .ok_or_else(|| AppError::CompletionNotFound(id.get()))?;
+
+    if record.cycle.is_none() {
+        repo::delete(&tx, record.task_id)?;
+    } else {
+        repo::delete_completion(&tx, id)?;
+    }
 
     tx.commit()?;
     Ok(())

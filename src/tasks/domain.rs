@@ -19,6 +19,19 @@ impl TaskId {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CompletionId(i64);
+
+impl CompletionId {
+    pub const fn new(id: i64) -> Self {
+        Self(id)
+    }
+
+    pub const fn get(self) -> i64 {
+        self.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskTitle(String);
 
@@ -114,6 +127,20 @@ impl YearMonth {
             )
         } else {
             (self.year(), self.month() + 1)
+        };
+        Self::new(year, month)
+    }
+
+    pub fn prev(self) -> Result<Self, DomainError> {
+        let (year, month) = if self.month() == 1 {
+            (
+                self.year()
+                    .checked_sub(1)
+                    .ok_or(DomainError::YearOverflow)?,
+                12,
+            )
+        } else {
+            (self.year(), self.month() - 1)
         };
         Self::new(year, month)
     }
@@ -251,11 +278,24 @@ pub struct CalendarMarker {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompletionReceipt {
-    pub completion_id: i64,
+    pub completion_id: CompletionId,
     pub task_id: TaskId,
     pub completed_on: Date,
     pub completed_cycle: Option<YearMonth>,
     pub reward: PositiveCategory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletedEntry {
+    pub id: CompletionId,
+    pub task_id: TaskId,
+    pub task_title: TaskTitle,
+    pub reward: PositiveCategory,
+    pub completed_on: Date,
+    /// `Some(cycle)` for monthly task completions; `None` for one-time tasks.
+    pub cycle: Option<YearMonth>,
+    /// Whether this completion can currently be undone without breaking monthly cycle ordering.
+    pub can_undo: bool,
 }
 
 /// Projects pending/upcoming task markers onto a specific month.
