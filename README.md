@@ -73,3 +73,7 @@ gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor
 update-desktop-database ~/.local/share/applications
 
 ```
+
+## License
+
+Distributed under the [MIT License](LICENSE).
