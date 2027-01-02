@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Chronolor
+Comment=Habit-tracking calendar and task manager
+Exec=chronolor
+Icon=io.github.jonas1541.Chronolor
+Terminal=false
+StartupNotify=true
+Categories=Utility;Calendar;GTK;GNOME;
+Keywords=calendar;habits;tasks;tracker;productivity;gnome;

@@ -350,6 +350,7 @@ impl SimpleComponent for App {
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
         super::load_css();
+        gtk::Window::set_default_icon_name(super::APP_ID);
 
         let today = jiff::ZonedDateTime::now().date();
         let current_score = scores::get_day(&db, today).unwrap_or_default();
