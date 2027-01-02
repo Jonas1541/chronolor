@@ -178,7 +178,7 @@ impl TasksView {
         let phys_btn = gtk::ToggleButton::with_label("Physical");
         let intel_btn = gtk::ToggleButton::with_label("Intellectual");
         intel_btn.set_group(Some(&phys_btn));
-        phys_btn.set_active(true);
+        intel_btn.set_active(true);
 
         let reward_toggle_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
@@ -304,10 +304,10 @@ impl TasksView {
                 return;
             };
 
-            let reward = if phys_btn.is_active() {
-                PositiveCategory::Physical
-            } else {
+            let reward = if intel_btn.is_active() {
                 PositiveCategory::Intellectual
+            } else {
+                PositiveCategory::Physical
             };
 
             let new_task = if monthly_switch.is_active() {
