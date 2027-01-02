@@ -159,6 +159,7 @@ impl TasksView {
             .label("Create")
             .css_classes(["suggested-action"])
             .build();
+        dialog.set_default_widget(Some(&create_btn));
 
         let header = adw::HeaderBar::builder()
             .show_start_title_buttons(false)
@@ -169,7 +170,10 @@ impl TasksView {
 
         let details_group = adw::PreferencesGroup::new();
 
-        let title_row = adw::EntryRow::builder().title("Title").build();
+        let title_row = adw::EntryRow::builder()
+            .title("Title")
+            .activates_default(true)
+            .build();
         title_row.connect_changed(|row| {
             row.remove_css_class("error");
         });
