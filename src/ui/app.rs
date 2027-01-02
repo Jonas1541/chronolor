@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use jiff::civil::Date;
 use relm4::adw;
@@ -18,6 +19,9 @@ use super::tasks_view::{TasksView, TasksViewInit, TasksViewMsg, TasksViewOutput}
 use super::year_view::{YearView, YearViewInit, YearViewMsg, YearViewOutput};
 use super::{month_short_name, shift_month};
 
+const SCROLL_ZOOM_THRESHOLD: f64 = 0.8;
+const SCROLL_ZOOM_COOLDOWN: Duration = Duration::from_millis(220);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
     Calendar,
@@ -34,8 +38,11 @@ pub enum ZoomLevel {
 #[derive(Debug)]
 pub enum AppMsg {
     TabChanged(ActiveTab),
+    SwitchTab(ActiveTab),
     ZoomLevelChanged(ZoomLevel),
     ZoomOut,
+    ZoomIn,
+    CtrlScroll(f64),
     OpenMonth { year: i16, month: i8 },
     OpenDay(Date),
     PrevMonth,
@@ -67,6 +74,9 @@ pub struct App {
     zoom_level: ZoomLevel,
     month_dirty: bool,
     year_dirty: bool,
+    scroll_accum: f64,
+    last_zoom_at: Option<Instant>,
+    view_stack: adw::ViewStack,
     nav_view: adw::NavigationView,
     day_view: Controller<DayView>,
     month_view: Controller<MonthView>,
@@ -90,8 +100,8 @@ impl App {
 
     const fn zoom_out_tooltip(&self) -> &'static str {
         match self.zoom_level {
-            ZoomLevel::Day => "Zoom out to Month",
-            ZoomLevel::Month => "Zoom out to Year",
+            ZoomLevel::Day => "Zoom out to Month (Ctrl+↓)",
+            ZoomLevel::Month => "Zoom out to Year (Ctrl+↓)",
             ZoomLevel::Year => "",
         }
     }
@@ -122,6 +132,75 @@ impl App {
     fn mark_calendar_dirty(&mut self) {
         self.month_dirty = true;
         self.year_dirty = true;
+    }
+
+    fn zoom_out(&mut self) {
+        if self.active_tab != ActiveTab::Calendar {
+            return;
+        }
+
+        match self.zoom_level {
+            ZoomLevel::Day => {
+                if self.month_dirty {
+                    self.reload_month();
+                }
+                self.nav_view.pop();
+            }
+            ZoomLevel::Month => {
+                if self.year_dirty {
+                    self.reload_year();
+                }
+                self.nav_view.pop();
+            }
+            ZoomLevel::Year => {}
+        }
+    }
+
+    fn zoom_in(&mut self) {
+        if self.active_tab != ActiveTab::Calendar {
+            return;
+        }
+
+        match self.zoom_level {
+            ZoomLevel::Year => {
+                self.reload_month();
+                if self
+                    .nav_view
+                    .visible_page()
+                    .and_then(|p| p.tag())
+                    .as_deref()
+                    == Some("year")
+                {
+                    self.nav_view.push_by_tag("month");
+                }
+            }
+            ZoomLevel::Month => {
+                let target_date = if self.selected_date.year() == self.viewed_year
+                    && self.selected_date.month() == self.viewed_month
+                {
+                    self.selected_date
+                } else if self.today.year() == self.viewed_year
+                    && self.today.month() == self.viewed_month
+                {
+                    self.today
+                } else {
+                    Date::new(self.viewed_year, self.viewed_month, 1).unwrap_or(self.today)
+                };
+
+                self.selected_date = target_date;
+                self.reload_day();
+                if self
+                    .nav_view
+                    .visible_page()
+                    .and_then(|p| p.tag())
+                    .as_deref()
+                    == Some("month")
+                {
+                    self.nav_view.push_by_tag("day");
+                }
+            }
+            ZoomLevel::Day => {}
+        }
     }
 
     fn reload_day(&mut self) {
@@ -368,6 +447,77 @@ impl SimpleComponent for App {
             nav_sender.input(AppMsg::ZoomLevelChanged(level));
         });
 
+        // Ctrl + Scroll to zoom out / in on the Calendar tab.
+        let scroll_controller =
+            gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        scroll_controller.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let scroll_window = root.clone();
+        let scroll_sender = sender.clone();
+        scroll_controller.connect_scroll(move |ctrl, _dx, dy| {
+            if !ctrl
+                .current_event_state()
+                .contains(gtk::gdk::ModifierType::CONTROL_MASK)
+            {
+                return gtk::glib::Propagation::Proceed;
+            }
+
+            if gtk::prelude::GtkWindowExt::focus(&scroll_window)
+                .is_some_and(|w| w.ancestor(adw::Dialog::static_type()).is_some())
+            {
+                return gtk::glib::Propagation::Proceed;
+            }
+
+            scroll_sender.input(AppMsg::CtrlScroll(dy));
+            gtk::glib::Propagation::Stop
+        });
+        nav_view.add_controller(scroll_controller);
+
+        // Ctrl + Arrow shortcuts for switching tabs (Left/Right) and zooming (Up/Down).
+        let key_controller = gtk::EventControllerKey::new();
+        key_controller.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let key_window = root.clone();
+        let key_sender = sender.clone();
+        key_controller.connect_key_pressed(move |_, key, _, state| {
+            let has_ctrl = state.contains(gtk::gdk::ModifierType::CONTROL_MASK);
+            let has_other = state.intersects(
+                gtk::gdk::ModifierType::ALT_MASK
+                    | gtk::gdk::ModifierType::SHIFT_MASK
+                    | gtk::gdk::ModifierType::SUPER_MASK,
+            );
+            if !has_ctrl || has_other {
+                return gtk::glib::Propagation::Proceed;
+            }
+
+            let blocked_by_focus =
+                gtk::prelude::GtkWindowExt::focus(&key_window).is_some_and(|w| {
+                    w.is::<gtk::Editable>() || w.ancestor(adw::Dialog::static_type()).is_some()
+                });
+            if blocked_by_focus {
+                return gtk::glib::Propagation::Proceed;
+            }
+
+            match key {
+                gtk::gdk::Key::Left => {
+                    key_sender.input(AppMsg::SwitchTab(ActiveTab::Calendar));
+                    gtk::glib::Propagation::Stop
+                }
+                gtk::gdk::Key::Right => {
+                    key_sender.input(AppMsg::SwitchTab(ActiveTab::Tasks));
+                    gtk::glib::Propagation::Stop
+                }
+                gtk::gdk::Key::Up => {
+                    key_sender.input(AppMsg::ZoomIn);
+                    gtk::glib::Propagation::Stop
+                }
+                gtk::gdk::Key::Down => {
+                    key_sender.input(AppMsg::ZoomOut);
+                    gtk::glib::Propagation::Stop
+                }
+                _ => gtk::glib::Propagation::Proceed,
+            }
+        });
+        root.add_controller(key_controller);
+
         let view_stack = adw::ViewStack::new();
         view_stack.add_titled_with_icon(
             &nav_view,
@@ -405,6 +555,9 @@ impl SimpleComponent for App {
             zoom_level: ZoomLevel::Day,
             month_dirty: false,
             year_dirty: false,
+            scroll_accum: 0.0,
+            last_zoom_at: None,
+            view_stack,
             nav_view,
             day_view,
             month_view,
@@ -413,7 +566,7 @@ impl SimpleComponent for App {
             toast_overlay,
         };
 
-        let view_stack_ref = &view_stack;
+        let view_stack_ref = &model.view_stack;
         let toast_overlay_ref = &model.toast_overlay;
         let widgets = view_output!();
 
@@ -434,25 +587,53 @@ impl SimpleComponent for App {
                     self.flush_visible_calendar_view();
                 }
             }
+            AppMsg::SwitchTab(tab) => {
+                let name = match tab {
+                    ActiveTab::Calendar => "calendar",
+                    ActiveTab::Tasks => "tasks",
+                };
+                self.view_stack.set_visible_child_name(name);
+            }
             AppMsg::ZoomLevelChanged(level) => {
                 self.zoom_level = level;
                 self.flush_visible_calendar_view();
             }
-            AppMsg::ZoomOut => match self.zoom_level {
-                ZoomLevel::Day => {
-                    if self.month_dirty {
-                        self.reload_month();
-                    }
-                    self.nav_view.pop();
+            AppMsg::ZoomOut => {
+                self.zoom_out();
+            }
+            AppMsg::ZoomIn => {
+                self.zoom_in();
+            }
+            AppMsg::CtrlScroll(dy) => {
+                if self.active_tab != ActiveTab::Calendar || dy.abs() < f64::EPSILON {
+                    return;
                 }
-                ZoomLevel::Month => {
-                    if self.year_dirty {
-                        self.reload_year();
-                    }
-                    self.nav_view.pop();
+
+                let now_instant = Instant::now();
+                if self
+                    .last_zoom_at
+                    .is_some_and(|prev| now_instant.duration_since(prev) < SCROLL_ZOOM_COOLDOWN)
+                {
+                    self.scroll_accum = 0.0;
+                    return;
                 }
-                ZoomLevel::Year => {}
-            },
+
+                if (self.scroll_accum > 0.0 && dy < 0.0) || (self.scroll_accum < 0.0 && dy > 0.0) {
+                    self.scroll_accum = 0.0;
+                }
+
+                self.scroll_accum += dy;
+
+                if self.scroll_accum >= SCROLL_ZOOM_THRESHOLD {
+                    self.scroll_accum = 0.0;
+                    self.last_zoom_at = Some(now_instant);
+                    self.zoom_out();
+                } else if self.scroll_accum <= -SCROLL_ZOOM_THRESHOLD {
+                    self.scroll_accum = 0.0;
+                    self.last_zoom_at = Some(now_instant);
+                    self.zoom_in();
+                }
+            }
             AppMsg::OpenMonth { year, month } => {
                 self.viewed_year = year;
                 self.viewed_month = month;

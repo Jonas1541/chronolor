@@ -1,7 +1,6 @@
 use jiff::civil::Date;
-use relm4::adw;
-use relm4::adw::prelude::*;
 use relm4::gtk;
+use relm4::gtk::prelude::*;
 use relm4::prelude::*;
 
 use crate::scores::DayScore;
@@ -61,70 +60,59 @@ impl SimpleComponent for DayView {
     type Output = DayViewOutput;
 
     view! {
-        gtk::ScrolledWindow {
-            set_hscrollbar_policy: gtk::PolicyType::Never,
+        gtk::Box {
+            set_orientation: gtk::Orientation::Vertical,
+            set_spacing: 20,
+            set_margin_all: 24,
+            set_hexpand: true,
             set_vexpand: true,
 
-            adw::Clamp {
-                set_maximum_size: 640,
-                set_margin_all: 24,
+            gtk::Box {
+                set_orientation: gtk::Orientation::Horizontal,
+                set_spacing: 12,
+                set_halign: gtk::Align::Center,
+
+                gtk::Button {
+                    set_icon_name: "go-previous-symbolic",
+                    add_css_class: "flat",
+                    add_css_class: "circular",
+                    set_tooltip_text: Some("Previous Day"),
+                    connect_clicked => DayViewMsg::PrevClicked,
+                },
 
                 gtk::Box {
                     set_orientation: gtk::Orientation::Vertical,
-                    set_spacing: 24,
-                    set_vexpand: true,
+                    set_spacing: 2,
+                    set_width_request: 260,
+                    set_valign: gtk::Align::Center,
 
-                    gtk::Box {
-                        set_orientation: gtk::Orientation::Horizontal,
-                        set_spacing: 12,
-                        set_halign: gtk::Align::Center,
-
-                        gtk::Button {
-                            set_icon_name: "go-previous-symbolic",
-                            add_css_class: "flat",
-                            add_css_class: "circular",
-                            set_tooltip_text: Some("Previous Day"),
-                            connect_clicked => DayViewMsg::PrevClicked,
-                        },
-
-                        gtk::Box {
-                            set_orientation: gtk::Orientation::Vertical,
-                            set_spacing: 2,
-                            set_width_request: 260,
-                            set_valign: gtk::Align::Center,
-
-                            gtk::Label {
-                                #[watch]
-                                set_label: &format_day_heading(model.date),
-                                add_css_class: "title-2",
-                            },
-
-                            gtk::Label {
-                                #[watch]
-                                set_label: &format_day_subheading(model.date, model.today),
-                                add_css_class: "dim-label",
-                                add_css_class: "caption",
-                            },
-                        },
-
-                        gtk::Button {
-                            set_icon_name: "go-next-symbolic",
-                            add_css_class: "flat",
-                            add_css_class: "circular",
-                            set_tooltip_text: Some("Next Day"),
-                            connect_clicked => DayViewMsg::NextClicked,
-                        },
+                    gtk::Label {
+                        #[watch]
+                        set_label: &format_day_heading(model.date),
+                        add_css_class: "title-2",
                     },
 
-                    #[local_ref]
-                    grid -> gtk::Grid {
-                        set_row_homogeneous: true,
-                        set_column_homogeneous: true,
-                        set_row_spacing: 16,
-                        set_column_spacing: 16,
-                        set_vexpand: true,
+                    gtk::Label {
+                        #[watch]
+                        set_label: &format_day_subheading(model.date, model.today),
+                        add_css_class: "dim-label",
+                        add_css_class: "caption",
                     },
                 },
+
+                gtk::Button {
+                    set_icon_name: "go-next-symbolic",
+                    add_css_class: "flat",
+                    add_css_class: "circular",
+                    set_tooltip_text: Some("Next Day"),
+                    connect_clicked => DayViewMsg::NextClicked,
+                },
+            },
+
+            gtk::AspectFrame::new(0.5, 0.5, 1.0, false) {
+                set_hexpand: true,
+                set_vexpand: true,
+                set_child: Some(grid),
             },
         }
     }
@@ -163,7 +151,14 @@ impl SimpleComponent for DayView {
             &sender,
         );
 
-        let grid = gtk::Grid::new();
+        let grid = gtk::Grid::builder()
+            .row_homogeneous(true)
+            .column_homogeneous(true)
+            .row_spacing(16)
+            .column_spacing(16)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
         grid.attach(&phys_card, 0, 0, 1, 1);
         grid.attach(&intel_card, 1, 0, 1, 1);
         grid.attach(&mild_card, 0, 1, 1, 1);
@@ -246,7 +241,10 @@ fn build_score_card(
         .child(&inner_box)
         .css_classes(["card", "score-card", css_class])
         .tooltip_text("Click to add +1")
-        .height_request(180)
+        .width_request(140)
+        .height_request(140)
+        .hexpand(true)
+        .vexpand(true)
         .build();
 
     let inc_sender = sender.clone();
@@ -269,7 +267,7 @@ fn build_score_card(
         dec_sender.input(DayViewMsg::DecrementClicked(category));
     });
 
-    let overlay = gtk::Overlay::new();
+    let overlay = gtk::Overlay::builder().hexpand(true).vexpand(true).build();
     overlay.set_child(Some(&card_button));
     overlay.add_overlay(&minus_button);
 

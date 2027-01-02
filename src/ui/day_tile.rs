@@ -27,8 +27,8 @@ pub fn build_day_tile(
 
     match mode {
         TileMode::Month => {
-            area.set_content_width(64);
-            area.set_content_height(64);
+            area.set_content_width(36);
+            area.set_content_height(36);
             area.set_hexpand(true);
             area.set_vexpand(true);
         }

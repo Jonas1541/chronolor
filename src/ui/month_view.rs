@@ -1,9 +1,8 @@
 use std::collections::BTreeMap;
 
 use jiff::civil::Date;
-use relm4::adw;
-use relm4::adw::prelude::*;
 use relm4::gtk;
+use relm4::gtk::prelude::*;
 use relm4::prelude::*;
 
 use crate::scores::{DayScore, MonthGrid};
@@ -63,10 +62,13 @@ impl MonthView {
         };
 
         let leading = usize::from(grid_data.leading_empty_cells);
+        let mut max_row = 0_i32;
+
         for (idx, date) in grid_data.days.iter().copied().enumerate() {
             let slot = leading + idx;
             let col = i32::try_from(slot % 7).unwrap_or(0);
             let row = i32::try_from(slot / 7).unwrap_or(0);
+            max_row = max_row.max(row);
 
             let score = self.scores.get(&date).copied().unwrap_or_default();
             let day_markers = self.markers.get(&date).map(Vec::as_slice).unwrap_or(&[]);
@@ -86,14 +88,15 @@ impl MonthView {
                 .css_classes([num_class])
                 .build();
 
-            let overlay = gtk::Overlay::new();
+            let overlay = gtk::Overlay::builder().hexpand(true).vexpand(true).build();
             overlay.set_child(Some(&tile));
             overlay.add_overlay(&day_label);
 
             let button = gtk::Button::builder()
                 .child(&overlay)
                 .css_classes(["month-day-btn"])
-                .height_request(70)
+                .hexpand(true)
+                .vexpand(true)
                 .build();
 
             if let Some(tip) = build_day_tooltip(date, score, day_markers, false) {
@@ -107,6 +110,12 @@ impl MonthView {
 
             self.days_grid.attach(&button, col, row, 1, 1);
         }
+
+        // Populate trailing rows so every month renders as a consistent 7x6 grid of 1:1 squares.
+        for empty_row in (max_row + 1)..6 {
+            let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            self.days_grid.attach(&spacer, 0, empty_row, 1, 1);
+        }
     }
 }
 
@@ -117,61 +126,59 @@ impl SimpleComponent for MonthView {
     type Output = MonthViewOutput;
 
     view! {
-        gtk::ScrolledWindow {
-            set_hscrollbar_policy: gtk::PolicyType::Never,
+        gtk::Box {
+            set_orientation: gtk::Orientation::Vertical,
+            set_spacing: 16,
+            set_margin_all: 24,
+            set_hexpand: true,
             set_vexpand: true,
 
-            adw::Clamp {
-                set_maximum_size: 760,
-                set_margin_all: 24,
+            gtk::Box {
+                set_orientation: gtk::Orientation::Horizontal,
+                set_spacing: 12,
+                set_halign: gtk::Align::Center,
 
-                gtk::Box {
+                gtk::Button {
+                    set_icon_name: "go-previous-symbolic",
+                    add_css_class: "flat",
+                    add_css_class: "circular",
+                    set_tooltip_text: Some("Previous Month"),
+                    connect_clicked => MonthViewMsg::PrevMonth,
+                },
+
+                gtk::Label {
+                    #[watch]
+                    set_label: &format!("{} {}", month_name(model.month), model.year),
+                    add_css_class: "title-2",
+                    set_width_request: 220,
+                },
+
+                gtk::Button {
+                    set_icon_name: "go-next-symbolic",
+                    add_css_class: "flat",
+                    add_css_class: "circular",
+                    set_tooltip_text: Some("Next Month"),
+                    connect_clicked => MonthViewMsg::NextMonth,
+                },
+            },
+
+            gtk::AspectFrame::new(0.5, 0.5, 7.0 / 6.35, false) {
+                set_hexpand: true,
+                set_vexpand: true,
+
+                #[wrap(Some)]
+                set_child = &gtk::Box {
                     set_orientation: gtk::Orientation::Vertical,
-                    set_spacing: 16,
+                    set_spacing: 8,
+                    set_hexpand: true,
                     set_vexpand: true,
 
-                    gtk::Box {
-                        set_orientation: gtk::Orientation::Horizontal,
-                        set_spacing: 12,
-                        set_halign: gtk::Align::Center,
+                    append: weekday_header,
 
-                        gtk::Button {
-                            set_icon_name: "go-previous-symbolic",
-                            add_css_class: "flat",
-                            add_css_class: "circular",
-                            set_tooltip_text: Some("Previous Month"),
-                            connect_clicked => MonthViewMsg::PrevMonth,
-                        },
-
-                        gtk::Label {
-                            #[watch]
-                            set_label: &format!("{} {}", month_name(model.month), model.year),
-                            add_css_class: "title-2",
-                            set_width_request: 220,
-                        },
-
-                        gtk::Button {
-                            set_icon_name: "go-next-symbolic",
-                            add_css_class: "flat",
-                            add_css_class: "circular",
-                            set_tooltip_text: Some("Next Month"),
-                            connect_clicked => MonthViewMsg::NextMonth,
-                        },
-                    },
-
-                    #[local_ref]
-                    weekday_header -> gtk::Grid {
-                        set_column_homogeneous: true,
-                        set_column_spacing: 8,
-                    },
-
-                    #[local_ref]
-                    days_grid -> gtk::Grid {
-                        set_row_homogeneous: true,
-                        set_column_homogeneous: true,
-                        set_row_spacing: 8,
-                        set_column_spacing: 8,
+                    gtk::AspectFrame::new(0.5, 0.0, 7.0 / 6.0, false) {
+                        set_hexpand: true,
                         set_vexpand: true,
+                        set_child: Some(days_grid),
                     },
                 },
             },
@@ -183,7 +190,11 @@ impl SimpleComponent for MonthView {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
-        let weekday_header = gtk::Grid::new();
+        let weekday_header = gtk::Grid::builder()
+            .column_homogeneous(true)
+            .column_spacing(8)
+            .hexpand(true)
+            .build();
         for (idx, name) in WEEKDAY_HEADERS.into_iter().enumerate() {
             let col = i32::try_from(idx).unwrap_or(0);
             let lbl = gtk::Label::builder()
@@ -194,7 +205,15 @@ impl SimpleComponent for MonthView {
             weekday_header.attach(&lbl, col, 0, 1, 1);
         }
 
-        let days_grid = gtk::Grid::new();
+        let days_grid = gtk::Grid::builder()
+            .row_homogeneous(true)
+            .column_homogeneous(true)
+            .row_spacing(8)
+            .column_spacing(8)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+
         let model = Self {
             year: init.year,
             month: init.month,
