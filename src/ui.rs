@@ -1,6 +1,9 @@
 mod app;
+mod day_tile;
 mod day_view;
+mod month_view;
 mod tasks_view;
+mod year_view;
 
 use jiff::civil::{Date, Weekday};
 use relm4::RelmApp;
@@ -26,6 +29,14 @@ pub(super) fn load_css() {
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
     }
+}
+
+pub(super) fn shift_month(year: i16, month: i8, delta: i8) -> Option<(i16, i8)> {
+    let total = i32::from(year) * 12 + i32::from(month - 1) + i32::from(delta);
+    let new_year = i16::try_from(total.div_euclid(12)).ok()?;
+    let new_month = i8::try_from(total.rem_euclid(12) + 1).ok()?;
+    Date::new(new_year, new_month, 1).ok()?;
+    Some((new_year, new_month))
 }
 
 pub(super) fn format_day_heading(date: Date) -> String {
@@ -191,6 +202,50 @@ const APP_CSS: &str = r#"
     border-radius: 999px;
     padding: 2px 9px;
     font-size: 11px;
+    font-weight: 700;
+}
+
+.month-day-btn {
+    padding: 0;
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    border-radius: 10px;
+    min-width: 0;
+    min-height: 0;
+}
+.month-day-btn:hover {
+    outline: 2px solid alpha(currentColor, 0.35);
+    outline-offset: 1px;
+}
+
+.day-num-empty {
+    font-size: 13px;
+    font-weight: 700;
+    padding: 2px 6px;
+    margin: 5px;
+}
+
+.day-num-colored {
+    font-size: 13px;
+    font-weight: 700;
+    color: #ffffff;
+    background-color: rgba(0, 0, 0, 0.48);
+    border-radius: 6px;
+    padding: 1px 6px;
+    margin: 5px;
+}
+
+.year-month-card {
+    padding: 12px;
+    border-radius: 12px;
+}
+.year-month-card:hover {
+    outline: 2px solid alpha(currentColor, 0.25);
+}
+
+.year-weekday {
+    font-size: 10px;
     font-weight: 700;
 }
 "#;

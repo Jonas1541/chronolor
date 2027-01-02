@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use jiff::civil::Date;
 use relm4::adw;
 use relm4::adw::prelude::*;
@@ -5,12 +7,16 @@ use relm4::gtk;
 use relm4::prelude::*;
 
 use crate::db::Database;
+use crate::error::AppError;
 use crate::scores::{self, DayScore};
 use crate::shared::{Category, PositiveCategory};
-use crate::tasks::{self, CompletionId, DeletedItem, NewTask, TaskId};
+use crate::tasks::{self, CalendarMarker, CompletionId, DeletedItem, NewTask, TaskId};
 
 use super::day_view::{DayView, DayViewInit, DayViewMsg, DayViewOutput};
+use super::month_view::{MonthView, MonthViewInit, MonthViewMsg, MonthViewOutput};
 use super::tasks_view::{TasksView, TasksViewInit, TasksViewMsg, TasksViewOutput};
+use super::year_view::{YearView, YearViewInit, YearViewMsg, YearViewOutput};
+use super::{month_short_name, shift_month};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -18,9 +24,24 @@ pub enum ActiveTab {
     Tasks,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZoomLevel {
+    Year,
+    Month,
+    Day,
+}
+
 #[derive(Debug)]
 pub enum AppMsg {
     TabChanged(ActiveTab),
+    ZoomLevelChanged(ZoomLevel),
+    ZoomOut,
+    OpenMonth { year: i16, month: i8 },
+    OpenDay(Date),
+    PrevMonth,
+    NextMonth,
+    PrevYear,
+    NextYear,
     Increment(Category),
     Decrement(Category),
     PrevDay,
@@ -39,14 +60,42 @@ pub struct App {
     db: Database,
     today: Date,
     selected_date: Date,
+    viewed_year: i16,
+    viewed_month: i8,
     current_score: DayScore,
     active_tab: ActiveTab,
+    zoom_level: ZoomLevel,
+    month_dirty: bool,
+    year_dirty: bool,
+    nav_view: adw::NavigationView,
     day_view: Controller<DayView>,
+    month_view: Controller<MonthView>,
+    year_view: Controller<YearView>,
     tasks_view: Controller<TasksView>,
     toast_overlay: adw::ToastOverlay,
 }
 
 impl App {
+    fn zoom_out_label(&self) -> String {
+        match self.zoom_level {
+            ZoomLevel::Day => format!(
+                "{} {}",
+                month_short_name(self.viewed_month),
+                self.viewed_year
+            ),
+            ZoomLevel::Month => self.viewed_year.to_string(),
+            ZoomLevel::Year => String::new(),
+        }
+    }
+
+    const fn zoom_out_tooltip(&self) -> &'static str {
+        match self.zoom_level {
+            ZoomLevel::Day => "Zoom out to Month",
+            ZoomLevel::Month => "Zoom out to Year",
+            ZoomLevel::Year => "",
+        }
+    }
+
     fn show_toast(&self, message: &str) {
         let toast = adw::Toast::new(message);
         toast.set_timeout(3);
@@ -70,6 +119,11 @@ impl App {
         self.toast_overlay.add_toast(toast);
     }
 
+    fn mark_calendar_dirty(&mut self) {
+        self.month_dirty = true;
+        self.year_dirty = true;
+    }
+
     fn reload_day(&mut self) {
         match scores::get_day(&self.db, self.selected_date) {
             Ok(score) => {
@@ -81,6 +135,59 @@ impl App {
                 });
             }
             Err(err) => self.show_toast(&format!("Failed to load day score: {err}")),
+        }
+    }
+
+    fn reload_month(&mut self) {
+        match load_month_data(&self.db, self.viewed_year, self.viewed_month) {
+            Ok((scores, markers)) => {
+                self.month_dirty = false;
+                self.month_view.emit(MonthViewMsg::SetState {
+                    year: self.viewed_year,
+                    month: self.viewed_month,
+                    today: self.today,
+                    scores,
+                    markers,
+                });
+            }
+            Err(err) => self.show_toast(&format!("Failed to load month view: {err}")),
+        }
+    }
+
+    fn reload_year(&mut self) {
+        match load_year_data(&self.db, self.viewed_year) {
+            Ok((scores, markers)) => {
+                self.year_dirty = false;
+                self.year_view.emit(YearViewMsg::SetState {
+                    year: self.viewed_year,
+                    today: self.today,
+                    scores,
+                    markers,
+                });
+            }
+            Err(err) => self.show_toast(&format!("Failed to load year view: {err}")),
+        }
+    }
+
+    fn flush_visible_calendar_view(&mut self) {
+        match self.zoom_level {
+            ZoomLevel::Month if self.month_dirty => self.reload_month(),
+            ZoomLevel::Year if self.year_dirty => self.reload_year(),
+            _ => {}
+        }
+    }
+
+    fn sync_viewed_to_selected_date(&mut self) {
+        let new_year = self.selected_date.year();
+        let new_month = self.selected_date.month();
+        if new_year != self.viewed_year {
+            self.viewed_year = new_year;
+            self.year_dirty = true;
+            self.month_dirty = true;
+        }
+        if new_month != self.viewed_month {
+            self.viewed_month = new_month;
+            self.month_dirty = true;
         }
     }
 
@@ -107,8 +214,8 @@ impl SimpleComponent for App {
     view! {
         adw::ApplicationWindow {
             set_title: Some("Chronolor"),
-            set_default_width: 720,
-            set_default_height: 620,
+            set_default_width: 820,
+            set_default_height: 660,
 
             #[wrap(Some)]
             set_content = &adw::ToolbarView {
@@ -120,10 +227,27 @@ impl SimpleComponent for App {
                     },
 
                     pack_start = &gtk::Button {
+                        #[watch]
+                        set_visible: model.active_tab == ActiveTab::Calendar
+                            && model.zoom_level != ZoomLevel::Year,
+                        #[watch]
+                        set_tooltip_text: Some(model.zoom_out_tooltip()),
+                        connect_clicked => AppMsg::ZoomOut,
+
+                        #[wrap(Some)]
+                        set_child = &adw::ButtonContent {
+                            set_icon_name: "go-previous-symbolic",
+                            #[watch]
+                            set_label: &model.zoom_out_label(),
+                        },
+                    },
+
+                    pack_start = &gtk::Button {
                         set_label: "Today",
                         #[watch]
                         set_visible: model.active_tab == ActiveTab::Calendar
-                            && model.selected_date != model.today,
+                            && (model.zoom_level != ZoomLevel::Day
+                                || model.selected_date != model.today),
                         connect_clicked => AppMsg::GoToday,
                     },
 
@@ -153,6 +277,11 @@ impl SimpleComponent for App {
         let initial_tasks = tasks::list_all(&db).unwrap_or_default();
         let initial_completed = tasks::list_completions(&db).unwrap_or_default();
 
+        let (initial_month_scores, initial_month_markers) =
+            load_month_data(&db, today.year(), today.month()).unwrap_or_default();
+        let (initial_year_scores, initial_year_markers) =
+            load_year_data(&db, today.year()).unwrap_or_default();
+
         let day_view = DayView::builder()
             .launch(DayViewInit {
                 date: today,
@@ -164,6 +293,33 @@ impl SimpleComponent for App {
                 DayViewOutput::Decrement(cat) => AppMsg::Decrement(cat),
                 DayViewOutput::PrevDay => AppMsg::PrevDay,
                 DayViewOutput::NextDay => AppMsg::NextDay,
+            });
+
+        let month_view = MonthView::builder()
+            .launch(MonthViewInit {
+                year: today.year(),
+                month: today.month(),
+                today,
+                scores: initial_month_scores,
+                markers: initial_month_markers,
+            })
+            .forward(sender.input_sender(), |output| match output {
+                MonthViewOutput::PrevMonth => AppMsg::PrevMonth,
+                MonthViewOutput::NextMonth => AppMsg::NextMonth,
+                MonthViewOutput::SelectDay(date) => AppMsg::OpenDay(date),
+            });
+
+        let year_view = YearView::builder()
+            .launch(YearViewInit {
+                year: today.year(),
+                today,
+                scores: initial_year_scores,
+                markers: initial_year_markers,
+            })
+            .forward(sender.input_sender(), |output| match output {
+                YearViewOutput::PrevYear => AppMsg::PrevYear,
+                YearViewOutput::NextYear => AppMsg::NextYear,
+                YearViewOutput::SelectMonth { year, month } => AppMsg::OpenMonth { year, month },
             });
 
         let tasks_view = TasksView::builder()
@@ -180,9 +336,41 @@ impl SimpleComponent for App {
                 TasksViewOutput::DeleteCompletion(id) => AppMsg::DeleteCompletion(id),
             });
 
+        let year_page = adw::NavigationPage::builder()
+            .child(year_view.widget())
+            .title("Year")
+            .tag("year")
+            .build();
+        let month_page = adw::NavigationPage::builder()
+            .child(month_view.widget())
+            .title("Month")
+            .tag("month")
+            .build();
+        let day_page = adw::NavigationPage::builder()
+            .child(day_view.widget())
+            .title("Day")
+            .tag("day")
+            .build();
+
+        let nav_view = adw::NavigationView::new();
+        nav_view.add(&year_page);
+        nav_view.add(&month_page);
+        nav_view.add(&day_page);
+        nav_view.replace_with_tags(&["year", "month", "day"]);
+
+        let nav_sender = sender.clone();
+        nav_view.connect_visible_page_notify(move |nv| {
+            let level = match nv.visible_page().and_then(|p| p.tag()).as_deref() {
+                Some("year") => ZoomLevel::Year,
+                Some("month") => ZoomLevel::Month,
+                _ => ZoomLevel::Day,
+            };
+            nav_sender.input(AppMsg::ZoomLevelChanged(level));
+        });
+
         let view_stack = adw::ViewStack::new();
         view_stack.add_titled_with_icon(
-            day_view.widget(),
+            &nav_view,
             Some("calendar"),
             "Calendar",
             "x-office-calendar-symbolic",
@@ -210,9 +398,17 @@ impl SimpleComponent for App {
             db,
             today,
             selected_date: today,
+            viewed_year: today.year(),
+            viewed_month: today.month(),
             current_score,
             active_tab: ActiveTab::Calendar,
+            zoom_level: ZoomLevel::Day,
+            month_dirty: false,
+            year_dirty: false,
+            nav_view,
             day_view,
+            month_view,
+            year_view,
             tasks_view,
             toast_overlay,
         };
@@ -228,11 +424,96 @@ impl SimpleComponent for App {
         let now = jiff::ZonedDateTime::now().date();
         if now != self.today {
             self.today = now;
+            self.mark_calendar_dirty();
         }
 
         match msg {
             AppMsg::TabChanged(tab) => {
                 self.active_tab = tab;
+                if tab == ActiveTab::Calendar {
+                    self.flush_visible_calendar_view();
+                }
+            }
+            AppMsg::ZoomLevelChanged(level) => {
+                self.zoom_level = level;
+                self.flush_visible_calendar_view();
+            }
+            AppMsg::ZoomOut => match self.zoom_level {
+                ZoomLevel::Day => {
+                    if self.month_dirty {
+                        self.reload_month();
+                    }
+                    self.nav_view.pop();
+                }
+                ZoomLevel::Month => {
+                    if self.year_dirty {
+                        self.reload_year();
+                    }
+                    self.nav_view.pop();
+                }
+                ZoomLevel::Year => {}
+            },
+            AppMsg::OpenMonth { year, month } => {
+                self.viewed_year = year;
+                self.viewed_month = month;
+                self.reload_month();
+                if self
+                    .nav_view
+                    .visible_page()
+                    .and_then(|p| p.tag())
+                    .as_deref()
+                    == Some("year")
+                {
+                    self.nav_view.push_by_tag("month");
+                }
+            }
+            AppMsg::OpenDay(date) => {
+                self.selected_date = date;
+                self.sync_viewed_to_selected_date();
+                self.reload_day();
+                if self
+                    .nav_view
+                    .visible_page()
+                    .and_then(|p| p.tag())
+                    .as_deref()
+                    == Some("month")
+                {
+                    self.nav_view.push_by_tag("day");
+                }
+            }
+            AppMsg::PrevMonth => {
+                if let Some((year, month)) = shift_month(self.viewed_year, self.viewed_month, -1) {
+                    if year != self.viewed_year {
+                        self.viewed_year = year;
+                        self.year_dirty = true;
+                    }
+                    self.viewed_month = month;
+                    self.reload_month();
+                }
+            }
+            AppMsg::NextMonth => {
+                if let Some((year, month)) = shift_month(self.viewed_year, self.viewed_month, 1) {
+                    if year != self.viewed_year {
+                        self.viewed_year = year;
+                        self.year_dirty = true;
+                    }
+                    self.viewed_month = month;
+                    self.reload_month();
+                }
+            }
+            AppMsg::PrevYear => {
+                if let Some(year) = self.viewed_year.checked_sub(1).filter(|&y| y >= 1900) {
+                    self.viewed_year = year;
+                    self.month_dirty = true;
+                    self.reload_year();
+                }
+            }
+            AppMsg::NextYear => {
+                if let Some(year) = self.viewed_year.checked_add(1).filter(|&y| y <= 2999) {
+                    self.viewed_year = year;
+                    self.month_dirty = true;
+                    self.reload_year();
+                }
             }
             AppMsg::Increment(category) => {
                 let mut updated = self.current_score;
@@ -240,6 +521,7 @@ impl SimpleComponent for App {
                 match scores::save_day(&self.db, self.selected_date, updated) {
                     Ok(()) => {
                         self.current_score = updated;
+                        self.mark_calendar_dirty();
                         self.day_view.emit(DayViewMsg::SetState {
                             date: self.selected_date,
                             today: self.today,
@@ -255,6 +537,7 @@ impl SimpleComponent for App {
                 match scores::save_day(&self.db, self.selected_date, updated) {
                     Ok(()) => {
                         self.current_score = updated;
+                        self.mark_calendar_dirty();
                         self.day_view.emit(DayViewMsg::SetState {
                             date: self.selected_date,
                             today: self.today,
@@ -267,28 +550,39 @@ impl SimpleComponent for App {
             AppMsg::PrevDay => {
                 if let Ok(prev) = self.selected_date.yesterday() {
                     self.selected_date = prev;
+                    self.sync_viewed_to_selected_date();
                     self.reload_day();
                 }
             }
             AppMsg::NextDay => {
                 if let Ok(next) = self.selected_date.tomorrow() {
                     self.selected_date = next;
+                    self.sync_viewed_to_selected_date();
                     self.reload_day();
                 }
             }
             AppMsg::GoToday => {
                 self.selected_date = self.today;
+                self.sync_viewed_to_selected_date();
                 self.reload_day();
+                if self.zoom_level != ZoomLevel::Day {
+                    self.nav_view.replace_with_tags(&["year", "month", "day"]);
+                    self.zoom_level = ZoomLevel::Day;
+                }
             }
             AppMsg::OpenNewTaskDialog => {
                 self.tasks_view.emit(TasksViewMsg::OpenNewTaskDialog);
             }
             AppMsg::CreateTask(new_task) => match tasks::create(&self.db, new_task) {
-                Ok(_) => self.reload_tasks(),
+                Ok(_) => {
+                    self.mark_calendar_dirty();
+                    self.reload_tasks();
+                }
                 Err(err) => self.show_toast(&format!("Failed to create task: {err}")),
             },
             AppMsg::CompleteTask(id) => match tasks::complete(&mut self.db, id, self.today) {
                 Ok(receipt) => {
+                    self.mark_calendar_dirty();
                     self.reload_tasks();
                     self.reload_day();
 
@@ -311,6 +605,7 @@ impl SimpleComponent for App {
             },
             AppMsg::UndoCompletion(id) => match tasks::undo_completion(&mut self.db, id) {
                 Ok(()) => {
+                    self.mark_calendar_dirty();
                     self.reload_tasks();
                     self.reload_day();
                     self.show_toast("Task completion undone");
@@ -319,6 +614,7 @@ impl SimpleComponent for App {
             },
             AppMsg::DeleteTask(id) => match tasks::delete(&mut self.db, id) {
                 Ok(deleted) => {
+                    self.mark_calendar_dirty();
                     self.reload_tasks();
                     self.show_undo_delete_toast("Task deleted", deleted, &sender);
                 }
@@ -330,6 +626,7 @@ impl SimpleComponent for App {
                         DeletedItem::Task(_) => "Task deleted",
                         DeletedItem::MonthlyCompletion(_) => "Removed from completed",
                     };
+                    self.mark_calendar_dirty();
                     self.reload_tasks();
                     self.show_undo_delete_toast(msg, deleted, &sender);
                 }
@@ -337,6 +634,7 @@ impl SimpleComponent for App {
             },
             AppMsg::RestoreDeleted(item) => match tasks::restore_deleted(&mut self.db, &item) {
                 Ok(()) => {
+                    self.mark_calendar_dirty();
                     self.reload_tasks();
                     self.show_toast("Restored");
                 }
@@ -344,4 +642,23 @@ impl SimpleComponent for App {
             },
         }
     }
+}
+
+type CalendarData = (
+    BTreeMap<Date, DayScore>,
+    BTreeMap<Date, Vec<CalendarMarker>>,
+);
+
+fn load_month_data(db: &Database, year: i16, month: i8) -> Result<CalendarData, AppError> {
+    let month_scores = scores::get_month(db, year, month)?;
+    let all_tasks = tasks::list_all(db)?;
+    let month_markers = tasks::pending_markers_for_month(&all_tasks, year, month)?;
+    Ok((month_scores, month_markers))
+}
+
+fn load_year_data(db: &Database, year: i16) -> Result<CalendarData, AppError> {
+    let year_scores = scores::get_year(db, year)?;
+    let all_tasks = tasks::list_all(db)?;
+    let year_markers = tasks::pending_markers_for_year(&all_tasks, year)?;
+    Ok((year_scores, year_markers))
 }
